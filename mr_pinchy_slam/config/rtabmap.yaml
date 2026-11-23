@@ -1,0 +1,82 @@
+### RTAB-Map (rtabmap_slam/rtabmap) with the 3D sonar cloud as a "lidar".
+#
+# Odometry comes from TF (odom -> mr_pinchy/base_link_ekf, robot_localization).
+# RTAB-Map keeps a pose graph + the sonar clouds (its memory of the environment),
+# closes loops with ICP and publishes map -> odom. Everything in the
+# "Xxx/Yyy" form is an RTAB-Map parameter and must stay a string.
+
+/**:
+  ros__parameters:
+    frame_id: mr_pinchy/base_link_ekf
+    odom_frame_id: odom
+    map_frame_id: map
+    publish_tf: true
+    wait_for_transform: 0.3
+
+    subscribe_depth: false
+    subscribe_rgb: false
+    subscribe_scan: false
+    subscribe_scan_cloud: true
+    subscribe_odom_info: false
+    approx_sync: false
+    sync_queue_size: 10
+    scan_cloud_max_points: 0
+    scan_normal_k: 10
+
+    # Per-link covariance assumed for odometry read from TF.
+    odom_tf_linear_variance: 0.001
+    odom_tf_angular_variance: 0.001
+
+    # No camera: disable visual loop closure, use ICP for everything.
+    Kp/MaxFeatures: "-1"
+    Reg/Strategy: "1"
+    Reg/Force3DoF: "false"
+
+    # ICP on the sonar cloud (~2 cm point spacing at 3 m, noisy). The 90x40 deg
+    # field of view overlaps little between visits, so acceptance is strict:
+    # tested offline on diver_3 against mocap, ratio 0.2 / distance 0.2 was the
+    # only setting that improved on dead reckoning (looser ones made it worse).
+    # Note: proximity (one-to-many) detection uses 2x this ratio internally.
+    Icp/PointToPlane: "true"
+    Icp/PointToPlaneK: "10"
+    Icp/PointToPlaneRadius: "0"
+    Icp/VoxelSize: "0.1"
+    Icp/MaxCorrespondenceDistance: "0.2"
+    Icp/Iterations: "30"
+    Icp/Epsilon: "0.001"
+    Icp/CorrespondenceRatio: "0.2"
+    Icp/OutlierRatio: "0.7"
+    Icp/MaxTranslation: "1.0"
+    Icp/MaxRotation: "0.8"
+
+    # Graph: trust DVL odometry for consecutive nodes, correct drift only with
+    # loop closures found near previously visited places.
+    RGBD/NeighborLinkRefining: "false"
+    RGBD/ProximityBySpace: "true"
+    RGBD/ProximityOdomGuess: "true"        # required: with ICP only (no camera) there is no other guess
+    RGBD/ProximityMaxGraphDepth: "0"
+    RGBD/ProximityPathMaxNeighbors: "10"   # merge 10 past scans before ICP (more overlap)
+    RGBD/LocalRadius: "4"
+    RGBD/LinearUpdate: "0.1"
+    RGBD/AngularUpdate: "0.1"
+    RGBD/OptimizeFromGraphEnd: "false"
+    Rtabmap/DetectionRate: "2"
+    Rtabmap/TimeThr: "0"
+    Mem/STMSize: "30"
+    Mem/NotLinkedNodesKept: "false"
+
+    # Occupancy / cloud map built from the sonar; every point is an obstacle
+    # (no ground segmentation, the world frame is z-down).
+    # These only shape the published map (cloud_map / grid_map), not the pose graph.
+    Grid/Sensor: "0"
+    Grid/3D: "true"
+    Grid/RayTracing: "false"
+    Grid/CellSize: "0.1"
+    Grid/RangeMax: "3.5"                   # sonar range noise grows with distance
+    Grid/NoiseFilteringRadius: "0.15"      # drop points with < 8 neighbours within 15 cm
+    Grid/NoiseFilteringMinNeighbors: "8"
+    Grid/MinClusterSize: "20"              # drop small isolated blobs
+    Grid/NormalsSegmentation: "false"
+    Grid/MinGroundHeight: "-100"   # empty "ground" band -> everything is an obstacle
+    Grid/MaxGroundHeight: "-99"
+    Grid/MaxObstacleHeight: "0"
