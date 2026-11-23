@@ -1,0 +1,171 @@
+"""Teleop stack like start_ctrl.launch.py, with DVL odometry instead of mocap.
+
+    joystick --> /mr_pinchy/cmd_vel_ref --> safety_filter (phd_cbf_ws) --> /mr_pinchy/cmd_vel --> twist controller
+
+Estimator: robot_localization on the Nucleus DVL (bottom-track velocity, gyro, AHRS
+attitude, pressure depth; config/ekf_dvl.yaml) -> /odometry/filtered, odom -> base_link_ekf.
+odom is the start frame: x = y = yaw = 0 where the robot is at launch, z = pressure depth.
+
+Start procedure: drive the robot (QGC manual mode) to the start pose, hold still, launch.
+Default start pose: tank mid-width, 2 m from the x = 0 end, facing the x = 9 end
+(args start_x/start_y/start_yaw/depth_offset). The static mocap -> odom transform puts
+odom there, so the tank model, "map", the DSP map and colav_real line up. The tank is
+for RViz only: CBF obstacles come from the sonar cloud alone (sonar_filter only
+height-crops the floor and surface) and the twist controller's tank check is off.
+
+Safety filter, second terminal (phd_cbf_ws env):
+    ros2 launch phd_bcbf start_real.launch.py odom_topic:=/odometry/filtered cbf_obstacle_source:=particle
+    (cbf_obstacle_source:=raw_pc for the baseline)
+"""
+import os
+
+import xacro
+from ament_index_python.packages import get_package_share_directory
+from launch import LaunchDescription
+from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.launch_description_sources import PythonLaunchDescriptionSource
+from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
+from launch_ros.actions import Node
+from launch_ros.substitutions import FindPackageShare
+
+PKG = "mr_pinchy_interface"
+BASE = "mr_pinchy/base_link_ekf"
+SONAR_FRAME = "mr_pinchy/sonar_link_ekf"
+ODOM_TOPIC = "/odometry/filtered"
+
+
+def static_tf(parent: str, child: str, xyz=(0.0, 0.0, 0.0), quat=(0.0, 0.0, 0.0, 1.0)) -> Node:
+    x, y, z = xyz
+    qx, qy, qz, qw = quat
+    return Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name="static_tf_" + child.split("/")[-1],
+        arguments=[
+            "--x", str(x), "--y", str(y), "--z", str(z),
+            "--qx", str(qx), "--qy", str(qy), "--qz", str(qz), "--qw", str(qw),
+            "--frame-id", parent, "--child-frame-id", child,
+        ],
+    )
+
+
+def generate_launch_description() -> LaunchDescription:
+    # --- Arguments ---------------------------------------------------------------
+    # Start pose in the mocap (tank) frame: x along the length (0..9 m), y across
+    # (-2.5..2.5 m), z down; z_mocap = pressure depth - depth_offset.
+    args = [
+        DeclareLaunchArgument("start_x", default_value="2.0", description="Start x in mocap frame (m)"),
+        DeclareLaunchArgument("start_y", default_value="0.0", description="Start y in mocap frame (m)"),
+        DeclareLaunchArgument("start_yaw", default_value="0.0", description="Start heading in mocap frame (rad)"),
+        DeclareLaunchArgument("depth_offset", default_value="0.95",
+                              description="Nucleus depth minus mocap z (m), ~0.95 in June 2026 bags"),
+        DeclareLaunchArgument("rviz_config", description="Absolute path to RViz config file",
+                              default_value=PathJoinSubstitution([FindPackageShare(PKG), "rviz", "ctrl_dvl.rviz"])),
+        DeclareLaunchArgument("use_sim_time", default_value="false", description="Use simulation clock"),
+    ]
+    use_sim_time = {"use_sim_time": LaunchConfiguration("use_sim_time")}
+
+    # --- Frames ------------------------------------------------------------------
+    # tank_base -> mocap -> map: the lab's values (identical if the lab also publishes them).
+    # mocap -> odom: the start pose. odom -> BASE: the EKF. BASE -> FLU / sonar / DVL: same
+    # numbers as brov_odom_ekf.
+    mocap_to_odom = Node(
+        package="tf2_ros",
+        executable="static_transform_publisher",
+        name="static_tf_odom",
+        arguments=[
+            "--x", LaunchConfiguration("start_x"), "--y", LaunchConfiguration("start_y"),
+            "--z", ["-", LaunchConfiguration("depth_offset")], "--yaw", LaunchConfiguration("start_yaw"),
+            "--frame-id", "mocap", "--child-frame-id", "odom",
+        ],
+    )
+    frames = [
+        static_tf("tank_base", "mocap", (0.0, 0.0, 2.8), (1.0, 0.0, 0.0, 0.0)),
+        static_tf("mocap", "map", quat=(0.7071068, 0.7071068, 0.0, 0.0)),
+        mocap_to_odom,
+        static_tf(BASE, "mr_pinchy/base_link_ekf_flu", quat=(1.0, 0.0, 0.0, 0.0)),
+        static_tf(BASE, SONAR_FRAME, (0.220, 0.0, -0.160), (0.0, -0.259, 0.0, 0.966)),
+        static_tf(BASE, "mr_pinchy/dvl_link", (0.002, -0.106, 0.141)),
+    ]
+
+    # --- Estimator -----------------------------------------------------------------
+    # Nucleus AHRS packet -> /dvl/ahrs (attitude, yaw from the start heading) + /dvl/depth.
+    dvl_ahrs_bridge = Node(
+        package=PKG, executable="dvl_ahrs_bridge", name="dvl_ahrs_bridge", output="screen",
+        parameters=[use_sim_time, {"zero_initial_yaw": True}],
+    )
+    ekf = Node(
+        package="robot_localization", executable="ekf_node", name="ekf_dvl", output="screen",
+        parameters=[PathJoinSubstitution([FindPackageShare(PKG), "config", "ekf_dvl.yaml"]), use_sim_time],
+    )
+
+    # --- Sonar and control -----------------------------------------------------------
+    sonar_launch = IncludeLaunchDescription(
+        PythonLaunchDescriptionSource(os.path.join(
+            get_package_share_directory("waterlinked_sonar_3d15"), "launch", "sonar_3d15.launch.py"))
+    )
+    # Height cut only (map is z-up; floor at z = -2.8, surface at ~0.2): keep points with
+    # z in [-3.0 + 0.8, 1.0 - 0.8] = [-2.2, 0.2], the same band as the mocap setup. Height
+    # comes from pressure depth + AHRS attitude, so it does not drift. x/y are unbounded:
+    # walls stay in the cloud as obstacles.
+    sonar_filter = Node(
+        package=PKG, executable="sonar_filter", name="sonar_filter", output="screen",
+        parameters=[use_sim_time, {
+            "map_frame": "map",
+            "tank_x_min": -100.0, "tank_x_max": 100.0,
+            "tank_y_min": -100.0, "tank_y_max": 100.0,
+            "tank_z_min": -3.0, "tank_z_max": 1.0,
+            "wall_margin": 0.8,
+        }],
+    )
+    twist_controller = Node(
+        package=PKG, executable="brov_ctrl_twist_simple", name="brov_ctrl_twist_simple", output="screen",
+        parameters=[use_sim_time, {"odom_topic": ODOM_TOPIC, "enable_tank_check": False}],
+    )
+
+    # --- Teleop ------------------------------------------------------------------
+    joy_node = Node(
+        package="joy", executable="joy_node", name="joy_node",
+        parameters=[{"deadzone": 0.05, "autorepeat_rate": 20.0}],
+    )
+    teleop_node = Node(
+        package="teleop_twist_joy", executable="teleop_node", name="teleop_twist_joy",
+        parameters=[{
+            "axis_linear.x": 1, "scale_linear.x": 0.2, "scale_linear_turbo.x": 0.6,   # surge, left stick Y
+            "axis_linear.y": 0, "scale_linear.y": 0.2,                                 # sway, left stick X
+            "axis_linear.z": 4, "scale_linear.z": 0.2,                                 # heave, right stick Y
+            "axis_angular.yaw": 3, "scale_angular.yaw": 0.3,                           # yaw, right stick X
+            "enable_button": 4, "require_enable_button": True,                         # deadman on LB
+            "publish_stamped_twist": True,
+            "frame": "mr_pinchy/base_link_ekf_flu",
+        }],
+        remappings=[("/cmd_vel", "/mr_pinchy/cmd_vel_ref")],
+    )
+
+    # --- Visualization -------------------------------------------------------------
+    tank_urdf = os.path.join(get_package_share_directory(PKG),
+                             "urdf", "watertank_description", "robots", "watertank_default.urdf.xacro")
+    tank_state_pub = Node(
+        package="robot_state_publisher", executable="robot_state_publisher", name="watertank_state_publisher",
+        parameters=[{"robot_description": xacro.process_file(tank_urdf).toxml()}, use_sim_time],
+        remappings=[("robot_description", "tank_description")],
+    )
+    rviz_node = Node(
+        package="rviz2", executable="rviz2", name="rviz2", output="screen",
+        arguments=["-d", LaunchConfiguration("rviz_config")],
+        parameters=[use_sim_time],
+    )
+
+    return LaunchDescription([
+        *args,
+        *frames,
+        dvl_ahrs_bridge,
+        ekf,
+        sonar_launch,
+        sonar_filter,
+        twist_controller,
+        joy_node,
+        teleop_node,
+        tank_state_pub,
+        rviz_node,
+    ])
