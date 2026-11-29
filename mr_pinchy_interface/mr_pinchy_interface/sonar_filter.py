@@ -76,7 +76,7 @@ class SonarFilter(Node):
 
         self._pc_pub = self.create_publisher(PointCloud2, "~/point_cloud", 10)
         self.create_subscription(
-            PointCloud2, "/sonar_node/point_cloud", self._pc_callback, 10
+            PointCloud2, "sonar_node/point_cloud", self._pc_callback, 10
         )
         self.create_timer(watchdog_check_period, self._watchdog_cb)
 

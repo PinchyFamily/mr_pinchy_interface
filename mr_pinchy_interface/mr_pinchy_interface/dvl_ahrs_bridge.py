@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Repack Nucleus AHRS packets for robot_localization.
 
-/nucleus_node/ahrs_packets (interfaces/AHRS)
-    -> /dvl/ahrs    sensor_msgs/Imu                          orientation only
-    -> /dvl/depth   geometry_msgs/PoseWithCovarianceStamped  z = pressure depth
+nucleus_node/ahrs_packets (interfaces/AHRS)
+    -> dvl/ahrs     sensor_msgs/Imu                          orientation only
+    -> dvl/depth    geometry_msgs/PoseWithCovarianceStamped  z = pressure depth
 
-Conventions: the odom frame is NED (z down) and the body frame mr_pinchy/base_link_ekf
+Topics are relative, so they follow the node namespace (e.g. /pinchy/dvl/ahrs).
+Conventions: the odom frame (mr_pinchy/odom) is NED (z down) and the body frame mr_pinchy/base_link_ekf
 is FRD, exactly what the Nucleus AHRS reports. Only fixed covariances are attached.
 
 zero_initial_yaw: the first heading reading is subtracted from all later ones, so the
@@ -36,9 +37,9 @@ from sensor_msgs.msg import Imu
 class DvlAhrsBridge(Node):
     def __init__(self) -> None:
         super().__init__("dvl_ahrs_bridge")
-        self.declare_parameter("input_topic", "/nucleus_node/ahrs_packets")
+        self.declare_parameter("input_topic", "nucleus_node/ahrs_packets")
         self.declare_parameter("imu_frame", "mr_pinchy/dvl_link")
-        self.declare_parameter("world_frame", "odom")
+        self.declare_parameter("world_frame", "mr_pinchy/odom")
         self.declare_parameter("orientation_std_deg", 2.0)
         self.declare_parameter("depth_std", 0.05)
         self.declare_parameter("depth_offset", 0.0)  # z = depth - depth_offset
@@ -52,8 +53,8 @@ class DvlAhrsBridge(Node):
         self._depth_var = self.get_parameter("depth_std").value ** 2
         self._depth_offset = self.get_parameter("depth_offset").value
 
-        self._imu_pub = self.create_publisher(Imu, "/dvl/ahrs", 10)
-        self._depth_pub = self.create_publisher(PoseWithCovarianceStamped, "/dvl/depth", 10)
+        self._imu_pub = self.create_publisher(Imu, "dvl/ahrs", 10)
+        self._depth_pub = self.create_publisher(PoseWithCovarianceStamped, "dvl/depth", 10)
         self.create_subscription(
             AHRS, self.get_parameter("input_topic").value, self._callback, 10
         )

@@ -1,37 +1,45 @@
 """Teleop stack like start_ctrl.launch.py, with DVL odometry instead of mocap.
 
-    joystick --> /mr_pinchy/cmd_vel_ref --> safety_filter (phd_cbf_ws) --> /mr_pinchy/cmd_vel --> twist controller
+    joystick --> cmd_vel_ref --> safety_filter (phd_cbf_ws) --> cmd_vel --> twist controller --> mavros
+
+Everything runs in the robot namespace (default /pinchy, arg `namespace`), like
+brov_bringup.launch.py: /pinchy/cmd_vel_ref, /pinchy/odometry/filtered, /pinchy/mavros/...
+TF stays global; robot frames carry the mr_pinchy/ prefix.
 
 Estimator: robot_localization on the Nucleus DVL (bottom-track velocity, gyro, AHRS
-attitude, pressure depth; config/ekf_dvl.yaml) -> /odometry/filtered, odom -> base_link_ekf.
-odom is the start frame: x = y = yaw = 0 where the robot is at launch, z = pressure depth.
+attitude, pressure depth; config/ekf_dvl.yaml) -> odometry/filtered and
+mr_pinchy/odom -> mr_pinchy/base_link_ekf. mr_pinchy/odom is the start frame:
+x = y = yaw = 0 where the robot is at launch, z = pressure depth.
 
 Start procedure: drive the robot (QGC manual mode) to the start pose, hold still, launch.
 Default start pose: tank mid-width, 2 m from the x = 0 end, facing the x = 9 end
-(args start_x/start_y/start_yaw/depth_offset). The static mocap -> odom transform puts
-odom there, so the tank model, "map", the DSP map and colav_real line up. The tank is
-for RViz only: CBF obstacles come from the sonar cloud alone (sonar_filter only
-height-crops the floor and surface) and the twist controller's tank check is off.
+(args start_x/start_y/start_yaw/depth_offset). The static mocap -> mr_pinchy/odom
+transform puts odom there, so the tank model, "map", the DSP map and colav_real line up.
+The tank is for RViz only: CBF obstacles come from the sonar cloud alone (sonar_filter
+only height-crops the floor and surface) and the twist controller's tank check is off.
 
 Safety filter, second terminal (phd_cbf_ws env):
-    ros2 launch phd_bcbf start_real.launch.py odom_topic:=/odometry/filtered cbf_obstacle_source:=particle
+    ros2 launch phd_bcbf start_real_pinchy.launch.py cbf_obstacle_source:=particle
     (cbf_obstacle_source:=raw_pc for the baseline)
+
+Bag replay: drivers:=false skips the sonar driver and the joystick; rviz:=false skips RViz.
 """
 import os
 
 import xacro
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
-from launch.actions import DeclareLaunchArgument, IncludeLaunchDescription
+from launch.actions import DeclareLaunchArgument, GroupAction, IncludeLaunchDescription
+from launch.conditions import IfCondition
 from launch.launch_description_sources import PythonLaunchDescriptionSource
 from launch.substitutions import LaunchConfiguration, PathJoinSubstitution
-from launch_ros.actions import Node
+from launch_ros.actions import Node, PushRosNamespace
 from launch_ros.substitutions import FindPackageShare
 
 PKG = "mr_pinchy_interface"
+ODOM_FRAME = "mr_pinchy/odom"
 BASE = "mr_pinchy/base_link_ekf"
 SONAR_FRAME = "mr_pinchy/sonar_link_ekf"
-ODOM_TOPIC = "/odometry/filtered"
 
 
 def static_tf(parent: str, child: str, xyz=(0.0, 0.0, 0.0), quat=(0.0, 0.0, 0.0, 1.0)) -> Node:
@@ -54,21 +62,25 @@ def generate_launch_description() -> LaunchDescription:
     # Start pose in the mocap (tank) frame: x along the length (0..9 m), y across
     # (-2.5..2.5 m), z down; z_mocap = pressure depth - depth_offset.
     args = [
+        DeclareLaunchArgument("namespace", default_value="pinchy", description="ROS namespace of this robot"),
         DeclareLaunchArgument("start_x", default_value="2.0", description="Start x in mocap frame (m)"),
         DeclareLaunchArgument("start_y", default_value="0.0", description="Start y in mocap frame (m)"),
         DeclareLaunchArgument("start_yaw", default_value="0.0", description="Start heading in mocap frame (rad)"),
         DeclareLaunchArgument("depth_offset", default_value="0.95",
                               description="Nucleus depth minus mocap z (m), ~0.95 in June 2026 bags"),
+        DeclareLaunchArgument("drivers", default_value="true", description="Start the sonar driver and the joystick"),
+        DeclareLaunchArgument("rviz", default_value="true", description="Start RViz"),
         DeclareLaunchArgument("rviz_config", description="Absolute path to RViz config file",
                               default_value=PathJoinSubstitution([FindPackageShare(PKG), "rviz", "ctrl_dvl.rviz"])),
         DeclareLaunchArgument("use_sim_time", default_value="false", description="Use simulation clock"),
     ]
     use_sim_time = {"use_sim_time": LaunchConfiguration("use_sim_time")}
+    drivers = IfCondition(LaunchConfiguration("drivers"))
 
-    # --- Frames ------------------------------------------------------------------
+    # --- Frames (TF is global: /tf, /tf_static) ------------------------------------------
     # tank_base -> mocap -> map: the lab's values (identical if the lab also publishes them).
-    # mocap -> odom: the start pose. odom -> BASE: the EKF. BASE -> FLU / sonar / DVL: same
-    # numbers as brov_odom_ekf.
+    # mocap -> mr_pinchy/odom: the start pose. mr_pinchy/odom -> BASE: the EKF.
+    # BASE -> FLU / sonar / DVL: same numbers as brov_odom_ekf.
     mocap_to_odom = Node(
         package="tf2_ros",
         executable="static_transform_publisher",
@@ -76,7 +88,7 @@ def generate_launch_description() -> LaunchDescription:
         arguments=[
             "--x", LaunchConfiguration("start_x"), "--y", LaunchConfiguration("start_y"),
             "--z", ["-", LaunchConfiguration("depth_offset")], "--yaw", LaunchConfiguration("start_yaw"),
-            "--frame-id", "mocap", "--child-frame-id", "odom",
+            "--frame-id", "mocap", "--child-frame-id", ODOM_FRAME,
         ],
     )
     frames = [
@@ -89,7 +101,7 @@ def generate_launch_description() -> LaunchDescription:
     ]
 
     # --- Estimator -----------------------------------------------------------------
-    # Nucleus AHRS packet -> /dvl/ahrs (attitude, yaw from the start heading) + /dvl/depth.
+    # Nucleus AHRS packet -> dvl/ahrs (attitude, yaw from the start heading) + dvl/depth.
     dvl_ahrs_bridge = Node(
         package=PKG, executable="dvl_ahrs_bridge", name="dvl_ahrs_bridge", output="screen",
         parameters=[use_sim_time, {"zero_initial_yaw": True}],
@@ -100,9 +112,13 @@ def generate_launch_description() -> LaunchDescription:
     )
 
     # --- Sonar and control -----------------------------------------------------------
+    # namespace:='' explicitly: the sonar launch has its own "namespace" arg, and ours would
+    # leak into it (-> /pinchy/pinchy/sonar_node). The group below already pushes /pinchy.
     sonar_launch = IncludeLaunchDescription(
         PythonLaunchDescriptionSource(os.path.join(
-            get_package_share_directory("waterlinked_sonar_3d15"), "launch", "sonar_3d15.launch.py"))
+            get_package_share_directory("waterlinked_sonar_3d15"), "launch", "sonar_3d15.launch.py")),
+        launch_arguments={"namespace": ""}.items(),
+        condition=drivers,
     )
     # Height cut only (map is z-up; floor at z = -2.8, surface at ~0.2): keep points with
     # z in [-3.0 + 0.8, 1.0 - 0.8] = [-2.2, 0.2], the same band as the mocap setup. Height
@@ -120,14 +136,22 @@ def generate_launch_description() -> LaunchDescription:
     )
     twist_controller = Node(
         package=PKG, executable="brov_ctrl_twist_simple", name="brov_ctrl_twist_simple", output="screen",
-        parameters=[use_sim_time, {"odom_topic": ODOM_TOPIC, "enable_tank_check": False}],
+        parameters=[use_sim_time, {
+            "cmd_topic": "cmd_vel",
+            "odom_topic": "odometry/filtered",
+            "manual_control_topic": "mavros/manual_control/send",
+            "enable_tank_check": False,
+        }],
     )
 
     # --- Teleop ------------------------------------------------------------------
     joy_node = Node(
         package="joy", executable="joy_node", name="joy_node",
         parameters=[{"deadzone": 0.05, "autorepeat_rate": 20.0}],
+        condition=drivers,
     )
+    # teleop publishes the relative "cmd_vel"; remap it to the safety filter's INPUT, so the
+    # joystick never reaches the twist controller directly.
     teleop_node = Node(
         package="teleop_twist_joy", executable="teleop_node", name="teleop_twist_joy",
         parameters=[{
@@ -139,7 +163,7 @@ def generate_launch_description() -> LaunchDescription:
             "publish_stamped_twist": True,
             "frame": "mr_pinchy/base_link_ekf_flu",
         }],
-        remappings=[("/cmd_vel", "/mr_pinchy/cmd_vel_ref")],
+        remappings=[("cmd_vel", "cmd_vel_ref")],
     )
 
     # --- Visualization -------------------------------------------------------------
@@ -154,18 +178,22 @@ def generate_launch_description() -> LaunchDescription:
         package="rviz2", executable="rviz2", name="rviz2", output="screen",
         arguments=["-d", LaunchConfiguration("rviz_config")],
         parameters=[use_sim_time],
+        condition=IfCondition(LaunchConfiguration("rviz")),
     )
 
     return LaunchDescription([
         *args,
-        *frames,
-        dvl_ahrs_bridge,
-        ekf,
-        sonar_launch,
-        sonar_filter,
-        twist_controller,
-        joy_node,
-        teleop_node,
-        tank_state_pub,
-        rviz_node,
+        GroupAction([
+            PushRosNamespace(LaunchConfiguration("namespace")),
+            *frames,
+            dvl_ahrs_bridge,
+            ekf,
+            sonar_launch,
+            sonar_filter,
+            twist_controller,
+            joy_node,
+            teleop_node,
+            tank_state_pub,
+            rviz_node,
+        ]),
     ])
